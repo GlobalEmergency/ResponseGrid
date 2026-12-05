@@ -78,6 +78,32 @@ describe('BackfillSupplyLinks', () => {
     expect(result.unmatchedLines).toBe(5);
   });
 
+  it('trata la carga suelta de expediciones (shipment_items) como cualquier otra fuente', async () => {
+    const { useCase, repo } = makeUseCase(
+      [water],
+      [
+        { source: 'shipment_items', name: 'Agua Potable', lines: 2 },
+        { source: 'shipment_items', name: 'Harina PAN', lines: 1 },
+      ],
+      2,
+    );
+
+    const result = await useCase.execute();
+
+    expect(repo.applyLinks).toHaveBeenCalledWith([
+      { source: 'shipment_items', name: 'Agua Potable', supplyId: 'sup-water' },
+    ]);
+    expect(result.linkedLines).toBe(2);
+    expect(result.unmatched).toEqual([
+      {
+        name: 'Harina PAN',
+        lines: 1,
+        sources: ['shipment_items'],
+        ambiguous: false,
+      },
+    ]);
+  });
+
   it('es idempotente: sin grupos resolubles no escribe nada', async () => {
     const { useCase, repo } = makeUseCase(
       [water],

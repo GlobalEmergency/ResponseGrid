@@ -4,15 +4,17 @@ export const SUPPLY_LINK_BACKFILL_REPOSITORY = Symbol(
 
 /**
  * De dónde sale una línea de material sin enlazar. Las cuatro primeras son las
- * tablas `*_items`/`*_lines` con columna `supply_id` (migración 0045); la
- * quinta son las líneas jsonb embebidas en `containers.lines`.
+ * tablas `*_items`/`*_lines` con columna `supply_id` (migración 0045); las dos
+ * últimas son líneas jsonb embebidas: `containers.lines` y la carga suelta de
+ * las expediciones, `shipments.items` (#317).
  */
 export type SupplyLineSource =
   | 'need_items'
   | 'offer_items'
   | 'resource_items'
   | 'donation_intake_lines'
-  | 'container_lines';
+  | 'container_lines'
+  | 'shipment_items';
 
 /** Texto libre de líneas con `supplyId` nulo, agrupado por fuente + nombre. */
 export interface UnlinkedLineGroup {

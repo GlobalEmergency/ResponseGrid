@@ -1,4 +1,4 @@
-import { eq } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import { createDb, Db } from '../../../../shared/db';
 import { containersTable, suppliesTable } from './schema';
 import {
@@ -17,7 +17,10 @@ import {
   resourceItemsTable,
   resourcesTable,
 } from '../../../resources/infrastructure/drizzle/schema';
+import { shipmentsTable } from '../../../logistics/infrastructure/drizzle/schema';
 import { DrizzleSupplyLinkBackfillRepository } from './drizzle-supply-link-backfill.repository';
+import { DrizzleSupplyCatalogReadModel } from './drizzle-supply-catalog.read-model';
+import { BackfillSupplyLinks } from '../../application/backfill-supply-links';
 import type { SupplyLineSnapshot } from '@globalemergency/warehouse-core/kernel';
 import type { Pool } from 'pg';
 
@@ -34,6 +37,9 @@ const OFFER = '11111111-2222-4333-8444-555555555502';
 const RESOURCE = '11111111-2222-4333-8444-555555555503';
 const INTAKE = '11111111-2222-4333-8444-555555555504';
 const CONTAINER = '11111111-2222-4333-8444-555555555505';
+const SHIPMENT = '11111111-2222-4333-8444-555555555506';
+const ORIGIN = '11111111-2222-4333-8444-555555555507';
+const DEST = '11111111-2222-4333-8444-555555555508';
 
 const NOW = new Date('2026-07-01T00:00:00.000Z');
 
@@ -50,6 +56,52 @@ function containerLine(
     presentation: null,
     expiresAt: null,
   };
+}
+
+/**
+ * Carga suelta de una expedición legacy (#317), tal y como quedó persistida
+ * antes de que existiera `supplyId`: la primera línea ni siquiera tiene la
+ * clave; la segunda la tiene a null; la tercera ya está enlazada a mano (con
+ * un texto que casaría con OTRO insumo, para probar que nunca se pisa).
+ */
+function legacyShipmentItems(): SupplyLineSnapshot[] {
+  return [
+    {
+      name: 'AGUA Potable',
+      quantity: 10,
+      unit: 'garrafas',
+      category: 'water',
+    } as unknown as SupplyLineSnapshot,
+    {
+      name: 'Harina PAN',
+      quantity: 4,
+      unit: 'kg',
+      category: 'food',
+      supplyId: null,
+      presentation: 'paquete 1kg',
+      expiresAt: null,
+    },
+    {
+      name: 'AGUA Potable',
+      quantity: 2,
+      unit: null,
+      category: 'water',
+      supplyId: SUPPLY_B,
+      presentation: null,
+      expiresAt: null,
+    },
+  ];
+}
+
+async function readShipment(db: Db) {
+  const [row] = await db
+    .select({
+      items: shipmentsTable.items,
+      updatedAt: shipmentsTable.updatedAt,
+    })
+    .from(shipmentsTable)
+    .where(eq(shipmentsTable.id, SHIPMENT));
+  return row;
 }
 
 describe('DrizzleSupplyLinkBackfillRepository (integration)', () => {
@@ -76,6 +128,7 @@ describe('DrizzleSupplyLinkBackfillRepository (integration)', () => {
     await db.delete(resourceItemsTable);
     await db.delete(resourcesTable);
     await db.delete(containersTable);
+    await db.delete(shipmentsTable);
     await db.delete(suppliesTable);
 
     await db.insert(suppliesTable).values([
@@ -209,6 +262,21 @@ describe('DrizzleSupplyLinkBackfillRepository (integration)', () => {
       createdAt: NOW,
       updatedAt: NOW,
     });
+
+    // Expedición ya entregada (estado terminal): se enlaza igual, como los
+    // contenedores sellados — el soft-link es metadato de catálogo.
+    await db.insert(shipmentsTable).values({
+      id: SHIPMENT,
+      code: 'EXP-0001',
+      emergencyId: EM,
+      originResourceId: ORIGIN,
+      destinationResourceId: DEST,
+      items: legacyShipmentItems(),
+      containerIds: [],
+      status: 'delivered',
+      createdAt: NOW,
+      updatedAt: NOW,
+    });
   });
 
   it('listUnlinked agrupa por texto crudo y fuente, ignorando las líneas ya enlazadas', async () => {
@@ -222,10 +290,13 @@ describe('DrizzleSupplyLinkBackfillRepository (integration)', () => {
         { source: 'donation_intake_lines', name: 'AGUA Potable', lines: 1 },
         { source: 'container_lines', name: 'AGUA Potable', lines: 1 },
         { source: 'container_lines', name: 'Harina PAN', lines: 1 },
+        { source: 'shipment_items', name: 'AGUA Potable', lines: 1 },
+        { source: 'shipment_items', name: 'Harina PAN', lines: 1 },
       ]),
     );
-    // La línea de contenedor ya enlazada y la need_item manual no aparecen.
-    expect(groups).toHaveLength(6);
+    // Las líneas jsonb ya enlazadas (contenedor y expedición) y la need_item
+    // manual no aparecen.
+    expect(groups).toHaveLength(8);
   });
 
   it('applyLinks enlaza solo supply_id nulos por (fuente, texto exacto), incluidas las líneas jsonb', async () => {
@@ -291,5 +362,134 @@ describe('DrizzleSupplyLinkBackfillRepository (integration)', () => {
 
     expect(first).toBe(3);
     expect(second).toBe(0);
+  });
+
+  it('applyLinks enlaza la carga suelta legacy de expediciones sin tocar el resto del jsonb', async () => {
+    const updated = await repo.applyLinks([
+      { source: 'shipment_items', name: 'AGUA Potable', supplyId: SUPPLY_A },
+      { source: 'shipment_items', name: 'Harina PAN', supplyId: SUPPLY_B },
+    ]);
+
+    // Línea sin clave supplyId + línea con supplyId null; la manual no cuenta.
+    expect(updated).toBe(2);
+
+    const shipment = await readShipment(db);
+    const [legacy, nullLinked, manual] = legacyShipmentItems();
+    // Solo cambia supplyId: name/quantity/unit/presentation intactos.
+    expect(shipment.items).toEqual([
+      { ...legacy, supplyId: SUPPLY_A },
+      { ...nullLinked, supplyId: SUPPLY_B },
+      manual,
+    ]);
+    expect(shipment.updatedAt.getTime()).toBeGreaterThan(NOW.getTime());
+
+    // Los parches de expediciones no se filtran a otras fuentes.
+    const [container] = await db
+      .select({ lines: containersTable.lines })
+      .from(containersTable)
+      .where(eq(containersTable.id, CONTAINER));
+    expect(container.lines[0].supplyId).toBeNull();
+  });
+
+  it('re-ejecutar sobre expediciones no actualiza nada y deja el jsonb idéntico', async () => {
+    const patches = [
+      {
+        source: 'shipment_items' as const,
+        name: 'AGUA Potable',
+        supplyId: SUPPLY_A,
+      },
+    ];
+
+    const first = await repo.applyLinks(patches);
+    const afterFirst = await readShipment(db);
+    const second = await repo.applyLinks(patches);
+    const afterSecond = await readShipment(db);
+
+    expect(first).toBe(1);
+    expect(second).toBe(0);
+    expect(afterSecond.items).toEqual(afterFirst.items);
+    // Sin escritura: ni siquiera se toca updated_at.
+    expect(afterSecond.updatedAt).toEqual(afterFirst.updatedAt);
+    // El enlace manual previo sobrevive a ambas ejecuciones.
+    expect(afterSecond.items[2].supplyId).toBe(SUPPLY_B);
+  });
+
+  it('BackfillSupplyLinks de punta a punta: la segunda ejecución informa 0 enlaces y no cambia nada', async () => {
+    const backfill = new BackfillSupplyLinks(
+      new DrizzleSupplyCatalogReadModel(db),
+      repo,
+    );
+
+    const before = await backfill.report();
+    expect(before.pendingLines).toBeGreaterThan(0);
+
+    const first = await backfill.execute();
+    const afterFirst = await readShipment(db);
+    const second = await backfill.execute();
+    const afterSecond = await readShipment(db);
+
+    // 'AGUA Potable' casa con 'Agua potable' (SUPPLY_A) por normalización.
+    expect(afterFirst.items[0].supplyId).toBe(SUPPLY_A);
+    expect(afterFirst.items[2].supplyId).toBe(SUPPLY_B);
+    expect(first.linkedLines).toBeGreaterThan(0);
+    expect(second.linkedLines).toBe(0);
+    expect(afterSecond.items).toEqual(afterFirst.items);
+    expect(afterSecond.updatedAt).toEqual(afterFirst.updatedAt);
+
+    // 'Harina PAN' no casa con 'Harina de maíz': queda en el informe como
+    // pendiente de alias, con la expedición entre sus fuentes.
+    expect(afterSecond.items[1].supplyId).toBeNull();
+    const after = await backfill.report();
+    expect(after.pendingLines).toBe(0);
+    const harina = after.unmatched.find((g) => g.name === 'Harina PAN');
+    expect(harina?.sources).toContain('shipment_items');
+  });
+  it('ignora expediciones con items legacy que no son un array de objetos', async () => {
+    // 0034 solo reescribió `items` cuando era un array: un valor escalar u
+    // objeto, o elementos que no son objetos, no deben tumbar el backfill.
+    await db.execute(sql`
+      INSERT INTO shipments (id, code, emergency_id, origin_resource_id,
+        destination_resource_id, items, container_ids, status, created_at,
+        updated_at)
+      VALUES
+        ('11111111-2222-4333-8444-555555555509', 'EXP-0002', ${EM}, ${ORIGIN},
+          ${DEST}, '{}'::jsonb, '{}', 'delivered', ${NOW}, ${NOW}),
+        ('11111111-2222-4333-8444-555555555510', 'EXP-0003', ${EM}, ${ORIGIN},
+          ${DEST}, '["texto suelto", 3]'::jsonb, '{}', 'delivered', ${NOW},
+          ${NOW})
+    `);
+
+    const groups = await repo.listUnlinked();
+    expect(groups.filter((g) => g.source === 'shipment_items')).toHaveLength(2);
+
+    const updated = await repo.applyLinks([
+      { source: 'shipment_items', name: 'Harina PAN', supplyId: SUPPLY_B },
+    ]);
+    expect(updated).toBe(1);
+  });
+  it('reenlaza una expedición que mezcla una línea válida con elementos null', async () => {
+    // El EXISTS la selecciona por la línea válida; el relink debe saltar el
+    // null en vez de lanzar y revertir toda la ejecución (#460).
+    await db.execute(sql`
+      INSERT INTO shipments (id, code, emergency_id, origin_resource_id,
+        destination_resource_id, items, container_ids, status, created_at,
+        updated_at)
+      VALUES ('11111111-2222-4333-8444-555555555511', 'EXP-0004', ${EM},
+        ${ORIGIN}, ${DEST},
+        '[null, {"name": "Leche en polvo", "quantity": 1, "unit": "kg", "category": "food"}]'::jsonb,
+        '{}', 'delivered', ${NOW}, ${NOW})
+    `);
+
+    const updated = await repo.applyLinks([
+      { source: 'shipment_items', name: 'Leche en polvo', supplyId: SUPPLY_A },
+    ]);
+
+    expect(updated).toBe(1);
+    const [row] = await db
+      .select({ items: shipmentsTable.items })
+      .from(shipmentsTable)
+      .where(eq(shipmentsTable.id, '11111111-2222-4333-8444-555555555511'));
+    expect(row.items[0]).toBeNull();
+    expect(row.items[1].supplyId).toBe(SUPPLY_A);
   });
 });

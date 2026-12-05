@@ -5754,7 +5754,7 @@ export interface components {
              * @example 12
              */
             lines: number;
-            sources: ("need_items" | "offer_items" | "resource_items" | "donation_intake_lines" | "container_lines")[];
+            sources: ("need_items" | "offer_items" | "resource_items" | "donation_intake_lines" | "container_lines" | "shipment_items")[];
             /**
              * @description true = el texto casa con varios insumos activos: fusionar duplicados en vez de crear un alias
              * @example false
