@@ -134,6 +134,17 @@ function hasUnlinkedLineNamed(
 }
 
 /**
+ * Línea jsonb aún sin enlazar. El jsonb legacy puede traer elementos que no
+ * son una línea (null, escalares, objetos sin `name`): se ignoran y se
+ * conservan tal cual en vez de lanzar y revertir todo el backfill.
+ */
+function isUnlinkedLine(line: unknown): line is SupplyLineSnapshot {
+  if (typeof line !== 'object' || line === null) return false;
+  const { name, supplyId } = line as Partial<SupplyLineSnapshot>;
+  return typeof name === 'string' && supplyId == null;
+}
+
+/**
  * Reenlaza un array de líneas jsonb (de un contenedor o de una expedición):
  * fija `supplyId` en las líneas aún sin enlazar cuyo `name` crudo esté en el
  * mapa. Pura para testearla sin BD; las líneas ya enlazadas nunca se tocan
@@ -146,7 +157,7 @@ export function relinkSupplyLines(
 ): { lines: SupplyLineSnapshot[]; relinked: number } {
   let relinked = 0;
   const next = lines.map((line) => {
-    if (line.supplyId != null) return line;
+    if (!isUnlinkedLine(line)) return line;
     const supplyId = supplyIdByName.get(line.name);
     if (supplyId === undefined) return line;
     relinked += 1;
@@ -199,9 +210,7 @@ export class DrizzleSupplyLinkBackfillRepository implements SupplyLinkBackfillRe
       const counts = new Map<string, number>();
       for (const row of rows) {
         for (const line of row.lines) {
-          // El filtro SQL ya descartó filas no-array; aquí se saltan los
-          // elementos sueltos que no son una línea con `name`.
-          if (typeof line?.name !== 'string' || line.supplyId != null) continue;
+          if (!isUnlinkedLine(line)) continue;
           counts.set(line.name, (counts.get(line.name) ?? 0) + 1);
         }
       }

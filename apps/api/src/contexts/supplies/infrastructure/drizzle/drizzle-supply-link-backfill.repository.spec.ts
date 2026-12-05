@@ -58,6 +58,21 @@ describe('relinkSupplyLines', () => {
     expect(result.lines[0]).toEqual({ ...legacy, supplyId: 'sup-water' });
   });
 
+  it('conserva tal cual los elementos que no son una línea (null, escalares)', () => {
+    const lines = [
+      null,
+      'texto suelto',
+      line({}),
+    ] as unknown as SupplyLineSnapshot[];
+
+    const result = relinkSupplyLines(lines, map);
+
+    expect(result.relinked).toBe(1);
+    expect(result.lines[0]).toBeNull();
+    expect(result.lines[1]).toBe('texto suelto');
+    expect(result.lines[2].supplyId).toBe('sup-water');
+  });
+
   it('devuelve relinked=0 cuando no hay nada que enlazar', () => {
     const lines = [line({ supplyId: 'sup-water' }), line({ name: 'Otro' })];
 

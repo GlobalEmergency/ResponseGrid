@@ -467,4 +467,29 @@ describe('DrizzleSupplyLinkBackfillRepository (integration)', () => {
     ]);
     expect(updated).toBe(1);
   });
+  it('reenlaza una expedición que mezcla una línea válida con elementos null', async () => {
+    // El EXISTS la selecciona por la línea válida; el relink debe saltar el
+    // null en vez de lanzar y revertir toda la ejecución (#460).
+    await db.execute(sql`
+      INSERT INTO shipments (id, code, emergency_id, origin_resource_id,
+        destination_resource_id, items, container_ids, status, created_at,
+        updated_at)
+      VALUES ('11111111-2222-4333-8444-555555555511', 'EXP-0004', ${EM},
+        ${ORIGIN}, ${DEST},
+        '[null, {"name": "Leche en polvo", "quantity": 1, "unit": "kg", "category": "food"}]'::jsonb,
+        '{}', 'delivered', ${NOW}, ${NOW})
+    `);
+
+    const updated = await repo.applyLinks([
+      { source: 'shipment_items', name: 'Leche en polvo', supplyId: SUPPLY_A },
+    ]);
+
+    expect(updated).toBe(1);
+    const [row] = await db
+      .select({ items: shipmentsTable.items })
+      .from(shipmentsTable)
+      .where(eq(shipmentsTable.id, '11111111-2222-4333-8444-555555555511'));
+    expect(row.items[0]).toBeNull();
+    expect(row.items[1].supplyId).toBe(SUPPLY_A);
+  });
 });
