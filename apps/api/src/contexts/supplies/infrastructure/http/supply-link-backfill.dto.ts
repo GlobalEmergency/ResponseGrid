@@ -6,6 +6,7 @@ const LINE_SOURCES = [
   'resource_items',
   'donation_intake_lines',
   'container_lines',
+  'shipment_items',
 ] as const;
 
 /** Un texto de línea que no casa con el catálogo (agregado por forma normalizada). */

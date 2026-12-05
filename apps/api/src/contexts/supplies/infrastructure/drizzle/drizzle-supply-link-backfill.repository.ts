@@ -1,4 +1,14 @@
-import { and, inArray, isNull, sql, eq } from 'drizzle-orm';
+import {
+  and,
+  eq,
+  inArray,
+  isNull,
+  sql,
+  type SQL,
+  type SQLWrapper,
+} from 'drizzle-orm';
+import type { PgDatabase } from 'drizzle-orm/pg-core';
+import type { NodePgQueryResultHKT } from 'drizzle-orm/node-postgres';
 import { Db } from '../../../../shared/db';
 import { SupplyLineSnapshot } from '@globalemergency/warehouse-core/kernel';
 import {
@@ -8,6 +18,7 @@ import {
   UnlinkedLineGroup,
 } from '@globalemergency/warehouse-core/catalog';
 import { containersTable } from './schema';
+import { shipmentsTable } from '../../../logistics/infrastructure/drizzle/schema';
 import { needItemsTable } from '../../../needs/infrastructure/drizzle/schema';
 import { offerItemsTable } from '../../../offers/infrastructure/drizzle/schema';
 import { donationIntakeLinesTable } from '../../../offers/infrastructure/drizzle/donation-intake-schema';
@@ -27,18 +38,109 @@ const LINE_TABLES = [
   ['donation_intake_lines', donationIntakeLinesTable],
 ] as const;
 
-/** Contenedores con alguna línea jsonb aún sin enlazar (clave ausente o null). */
-const hasUnlinkedLine = sql`EXISTS (
-  SELECT 1 FROM jsonb_array_elements(${containersTable.lines}) AS l
-  WHERE (l->>'supplyId') IS NULL
-)`;
+/** Ejecutor común a `Db` y a la transacción de `applyLinks`. */
+type Executor = PgDatabase<NodePgQueryResultHKT>;
+
+/** Fila jsonb de un agregado: su id + el array completo de líneas. */
+interface JsonbLineRow {
+  id: string;
+  lines: SupplyLineSnapshot[];
+}
 
 /**
- * Reenlaza las líneas jsonb de un contenedor: fija `supplyId` en las líneas
- * aún sin enlazar cuyo `name` crudo esté en el mapa. Pura para testearla sin
- * BD; las líneas ya enlazadas nunca se tocan (idempotencia).
+ * Una fuente de líneas jsonb embebidas en un agregado (`containers.lines`,
+ * `shipments.items`). Ambas guardan `SupplyLineSnapshot[]`, así que comparten
+ * el mismo relink read-modify-write; añadir la próxima es una entrada en
+ * {@link JSONB_LINE_SOURCES} + el literal en `SupplyLineSource`.
  */
-export function relinkContainerLines(
+interface JsonbLineSource {
+  source: SupplyLineSource;
+  /** Columna jsonb con las líneas (para los filtros `EXISTS`). */
+  column: SQLWrapper;
+  /** Lee (id, líneas) de las filas que cumplen `where`, opcionalmente `FOR UPDATE`. */
+  select(db: Executor, where: SQL, forUpdate: boolean): Promise<JsonbLineRow[]>;
+  /** Sobrescribe el array completo de líneas de una fila. */
+  update(db: Executor, id: string, lines: SupplyLineSnapshot[]): Promise<void>;
+}
+
+const JSONB_LINE_SOURCES: readonly JsonbLineSource[] = [
+  {
+    source: 'container_lines',
+    column: containersTable.lines,
+    async select(db, where, forUpdate) {
+      const query = db
+        .select({ id: containersTable.id, lines: containersTable.lines })
+        .from(containersTable)
+        .where(where);
+      return forUpdate ? query.for('update') : query;
+    },
+    async update(db, id, lines) {
+      await db
+        .update(containersTable)
+        .set({ lines, updatedAt: new Date() })
+        .where(eq(containersTable.id, id));
+    },
+  },
+  {
+    source: 'shipment_items',
+    column: shipmentsTable.items,
+    async select(db, where, forUpdate) {
+      const query = db
+        .select({ id: shipmentsTable.id, lines: shipmentsTable.items })
+        .from(shipmentsTable)
+        .where(where);
+      return forUpdate ? query.for('update') : query;
+    },
+    async update(db, id, lines) {
+      await db
+        .update(shipmentsTable)
+        .set({ items: lines, updatedAt: new Date() })
+        .where(eq(shipmentsTable.id, id));
+    },
+  },
+];
+
+/**
+ * Las líneas de la columna jsonb como filas `l`, solo las que son objetos. Un
+ * `items`/`lines` legacy que no sea array (0034 solo reescribió los arrays) se
+ * trata como vacío: con `jsonb_array_elements` a secas Postgres lanzaría
+ * "cannot extract elements" y tumbaría el backfill entero. El CASE (y no un
+ * `AND` previo) garantiza el orden de evaluación.
+ */
+function unlinkedLineElements(column: SQLWrapper): SQL {
+  return sql`SELECT 1 FROM jsonb_array_elements(
+      CASE WHEN jsonb_typeof(${column}) = 'array' THEN ${column} ELSE '[]'::jsonb END
+    ) AS l
+    WHERE jsonb_typeof(l) = 'object' AND (l->>'supplyId') IS NULL`;
+}
+
+/** Filas con alguna línea jsonb aún sin enlazar (clave ausente o null). */
+function hasUnlinkedLine(column: SQLWrapper): SQL {
+  return sql`EXISTS (${unlinkedLineElements(column)})`;
+}
+
+/** Filas con alguna línea sin enlazar cuyo `name` crudo esté en `names`. */
+function hasUnlinkedLineNamed(
+  column: SQLWrapper,
+  names: readonly string[],
+): SQL {
+  const nameList = sql.join(
+    names.map((name) => sql`${name}`),
+    sql`, `,
+  );
+  return sql`EXISTS (
+    ${unlinkedLineElements(column)} AND (l->>'name') IN (${nameList})
+  )`;
+}
+
+/**
+ * Reenlaza un array de líneas jsonb (de un contenedor o de una expedición):
+ * fija `supplyId` en las líneas aún sin enlazar cuyo `name` crudo esté en el
+ * mapa. Pura para testearla sin BD; las líneas ya enlazadas nunca se tocan
+ * (idempotencia). Las líneas legacy sin clave `supplyId` cuentan como sin
+ * enlazar.
+ */
+export function relinkSupplyLines(
   lines: readonly SupplyLineSnapshot[],
   supplyIdByName: ReadonlyMap<string, string>,
 ): { lines: SupplyLineSnapshot[]; relinked: number } {
@@ -55,13 +157,15 @@ export function relinkContainerLines(
 
 /**
  * Backfill de soft-links sobre las tablas de {@link LINE_TABLES} y sobre las
- * líneas jsonb de `containers.lines`. Las tablas de otros contextos se
+ * líneas jsonb de {@link JSONB_LINE_SOURCES} (`containers.lines` y
+ * `shipments.items`, #317). Las tablas de otros contextos se
  * importan directamente (mismo patrón que identity/metrics): esto es una
  * operación de gobernanza del catálogo que corre por debajo de los agregados,
  * y el guard `supply_id IS NULL` garantiza que nunca pisa un enlace ya hecho.
- * También enlaza líneas de contenedores sellados/expedidos a propósito: el
- * soft-link es metadato de catálogo, no altera el contenido declarado
- * (name/quantity) que congela el sellado.
+ * También enlaza líneas de contenedores sellados/expedidos y de expediciones en
+ * estado terminal (entregadas/fallidas/canceladas) a propósito: el soft-link es
+ * metadato de catálogo, no altera el contenido declarado (name/quantity) que
+ * congela el sellado o el cierre de la expedición.
  */
 export class DrizzleSupplyLinkBackfillRepository implements SupplyLinkBackfillRepository {
   constructor(private readonly db: Db) {}
@@ -85,25 +189,25 @@ export class DrizzleSupplyLinkBackfillRepository implements SupplyLinkBackfillRe
       }),
     );
 
-    const containerRows = await this.db
-      .select({ lines: containersTable.lines })
-      .from(containersTable)
-      .where(hasUnlinkedLine);
-
-    const containerCounts = new Map<string, number>();
-    for (const row of containerRows) {
-      for (const line of row.lines) {
-        if (line.supplyId != null) continue;
-        containerCounts.set(
-          line.name,
-          (containerCounts.get(line.name) ?? 0) + 1,
-        );
-      }
-    }
-
     const groups = perTable.flat();
-    for (const [name, lines] of containerCounts) {
-      groups.push({ source: 'container_lines', name, lines });
+    for (const jsonb of JSONB_LINE_SOURCES) {
+      const rows = await jsonb.select(
+        this.db,
+        hasUnlinkedLine(jsonb.column),
+        false,
+      );
+      const counts = new Map<string, number>();
+      for (const row of rows) {
+        for (const line of row.lines) {
+          // El filtro SQL ya descartó filas no-array; aquí se saltan los
+          // elementos sueltos que no son una línea con `name`.
+          if (typeof line?.name !== 'string' || line.supplyId != null) continue;
+          counts.set(line.name, (counts.get(line.name) ?? 0) + 1);
+        }
+      }
+      for (const [name, lines] of counts) {
+        groups.push({ source: jsonb.source, name, lines });
+      }
     }
     return groups;
   }
@@ -133,37 +237,28 @@ export class DrizzleSupplyLinkBackfillRepository implements SupplyLinkBackfillRe
         }
       }
 
-      const containerPatches = grouped.get('container_lines');
-      if (containerPatches !== undefined) {
+      for (const jsonb of JSONB_LINE_SOURCES) {
+        const perSupply = grouped.get(jsonb.source);
+        if (perSupply === undefined) continue;
         const supplyIdByName = new Map<string, string>();
-        for (const [supplyId, names] of containerPatches) {
+        for (const [supplyId, names] of perSupply) {
           for (const name of names) supplyIdByName.set(name, supplyId);
         }
         // FOR UPDATE: el relink es read-modify-write del jsonb completo; sin
-        // bloqueo, un save() concurrente del agregado Container (que también
-        // sobrescribe `lines` entero) perdería líneas en silencio. Solo se
-        // bloquean los contenedores que de verdad tienen algo que enlazar.
-        const nameList = sql.join(
-          [...supplyIdByName.keys()].map((name) => sql`${name}`),
-          sql`, `,
+        // bloqueo, un save() concurrente del Container (que sobrescribe `lines`
+        // entero) perdería líneas en silencio. El save() de Shipment no
+        // reescribe `items` tras el insert, pero se bloquea igual por
+        // coherencia. Solo se bloquean las filas que de verdad tienen algo que
+        // enlazar.
+        const rows = await jsonb.select(
+          tx,
+          hasUnlinkedLineNamed(jsonb.column, [...supplyIdByName.keys()]),
+          true,
         );
-        const rows = await tx
-          .select({ id: containersTable.id, lines: containersTable.lines })
-          .from(containersTable)
-          .where(
-            sql`EXISTS (
-              SELECT 1 FROM jsonb_array_elements(${containersTable.lines}) AS l
-              WHERE (l->>'supplyId') IS NULL AND (l->>'name') IN (${nameList})
-            )`,
-          )
-          .for('update');
         for (const row of rows) {
-          const result = relinkContainerLines(row.lines, supplyIdByName);
+          const result = relinkSupplyLines(row.lines, supplyIdByName);
           if (result.relinked === 0) continue;
-          await tx
-            .update(containersTable)
-            .set({ lines: result.lines, updatedAt: new Date() })
-            .where(eq(containersTable.id, row.id));
+          await jsonb.update(tx, row.id, result.lines);
           updated += result.relinked;
         }
       }

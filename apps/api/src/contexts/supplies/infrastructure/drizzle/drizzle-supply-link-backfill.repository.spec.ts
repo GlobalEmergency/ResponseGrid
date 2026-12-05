@@ -1,4 +1,4 @@
-import { relinkContainerLines } from './drizzle-supply-link-backfill.repository';
+import { relinkSupplyLines } from './drizzle-supply-link-backfill.repository';
 import { SupplyLineSnapshot } from '@globalemergency/warehouse-core/kernel';
 
 function line(overrides: Partial<SupplyLineSnapshot>): SupplyLineSnapshot {
@@ -14,7 +14,7 @@ function line(overrides: Partial<SupplyLineSnapshot>): SupplyLineSnapshot {
   };
 }
 
-describe('relinkContainerLines', () => {
+describe('relinkSupplyLines', () => {
   const map = new Map([['Agua potable', 'sup-water']]);
 
   it('enlaza solo las líneas sin supplyId cuyo nombre crudo casa', () => {
@@ -24,7 +24,7 @@ describe('relinkContainerLines', () => {
       line({ supplyId: 'sup-manual' }),
     ];
 
-    const result = relinkContainerLines(lines, map);
+    const result = relinkSupplyLines(lines, map);
 
     expect(result.relinked).toBe(1);
     expect(result.lines[0].supplyId).toBe('sup-water');
@@ -35,7 +35,7 @@ describe('relinkContainerLines', () => {
   it('no muta el array original y preserva el resto de campos de la línea', () => {
     const original = line({ quantity: 7, presentation: 'botella 1.5L' });
 
-    const result = relinkContainerLines([original], map);
+    const result = relinkSupplyLines([original], map);
 
     expect(original.supplyId).toBeNull();
     expect(result.lines[0]).toEqual({
@@ -44,10 +44,24 @@ describe('relinkContainerLines', () => {
     });
   });
 
+  it('trata como sin enlazar una línea legacy sin clave supplyId', () => {
+    const legacy = {
+      name: 'Agua potable',
+      quantity: 2,
+      unit: null,
+      category: 'water',
+    } as unknown as SupplyLineSnapshot;
+
+    const result = relinkSupplyLines([legacy], map);
+
+    expect(result.relinked).toBe(1);
+    expect(result.lines[0]).toEqual({ ...legacy, supplyId: 'sup-water' });
+  });
+
   it('devuelve relinked=0 cuando no hay nada que enlazar', () => {
     const lines = [line({ supplyId: 'sup-water' }), line({ name: 'Otro' })];
 
-    const result = relinkContainerLines(lines, map);
+    const result = relinkSupplyLines(lines, map);
 
     expect(result.relinked).toBe(0);
     expect(result.lines).toEqual(lines);

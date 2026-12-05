@@ -15585,7 +15585,8 @@
                 "offer_items",
                 "resource_items",
                 "donation_intake_lines",
-                "container_lines"
+                "container_lines",
+                "shipment_items"
               ]
             }
           },
